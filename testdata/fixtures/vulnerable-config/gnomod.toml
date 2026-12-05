@@ -1,0 +1,2 @@
+module = "gno.land/r/edgecase/vulnerableconfig"
+gno = "0.9"
