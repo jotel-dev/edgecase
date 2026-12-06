@@ -2,7 +2,11 @@
 
 Adversarial testing and reproducible security evidence for Gno.land smart contracts.
 
-**Development status — initial setup.** No application functionality has been implemented. All capabilities, integrations, and milestones described below are planned. Wallet authentication and testnet deployment remain unverified.
+**Development status — local authorization milestone.** Implemented for the reviewed owner-only configuration fixtures (`gno/realms/config` and `testdata/fixtures/vulnerable-config`):
+- **Authorization detector (`internal/analysis`):** Static Gno AST check for missing immediate-caller (`cur.Previous().Address()`) versus `owner` checks on `UpdateConfig` writes to `configValue`.
+- **Scenario generator (`internal/scenarios`):** Deterministic `AuthorizationScenario` builder with SHA-256 snapshot digests and fail-closed validation against incomplete or mismatched analysis.
+- **Local evidence runner (`internal/runner`):** Copies verified fixtures into a disposable workspace, executes `gno test` using pinned Gno `v1.8.1` with a bounded timeout, scrubbed environment, process-group cleanup, and `unshare --kill-child -Urn` network/user namespace isolation (when available), and upgrades `Potential` to `Confirmed` only on complete runtime state-change evidence.
+- **Known limitations:** No filesystem jail (`FilesystemIsolated: false`; the `gno` process retains read access to `gno-src` and user-readable host paths), Linux/WSL-specific namespace/process-group isolation, and scope restricted to the reviewed local authorization fixtures. Deployed-contract scanning, wallet authentication, broad vulnerability coverage, and testnet deployment are not yet implemented.
 
 ## Problem and solution
 
