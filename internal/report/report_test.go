@@ -176,6 +176,34 @@ func TestBuildStaticFindingsRemainPotential(t *testing.T) {
 	if len(rep.Findings) != 1 || rep.Findings[0].Classification != ClassificationPotential {
 		t.Fatalf("expected ClassificationPotential, got %+v", rep.Findings)
 	}
+	if rep.Findings[0].Detector != analysis.DetectorAuthorization {
+		t.Fatalf("expected default detector %q, got %q", analysis.DetectorAuthorization, rep.Findings[0].Detector)
+	}
+}
+
+func TestBuildPreservesDetectorIdentifier(t *testing.T) {
+	f, err := intake.NewFile("shop.gno", []byte("package shop\nimport \"chain/runtime/unsafe\"\nvar c int64\nfunc Buy(cur realm) {\n\tc += unsafe.OriginSend().AmountOf(\"ugnot\")\n}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := buildTestDeployedSnapshot(t, "gno.land/r/demo/shop", []intake.File{f}, nil)
+	res, err := analysis.CheckUnsafeOriginSendSnapshot(snap)
+	if err != nil {
+		t.Fatalf("CheckUnsafeOriginSendSnapshot: %v", err)
+	}
+	rep, err := Build(snap, nil, res)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if len(rep.Findings) != 1 {
+		t.Fatalf("expected 1 finding, got %d", len(rep.Findings))
+	}
+	if rep.Findings[0].Detector != analysis.DetectorUnsafeOriginSend {
+		t.Fatalf("expected detector %q, got %q", analysis.DetectorUnsafeOriginSend, rep.Findings[0].Detector)
+	}
+	if rep.Findings[0].Classification != ClassificationPotential {
+		t.Fatalf("expected ClassificationPotential, got %q", rep.Findings[0].Classification)
+	}
 }
 
 func TestBuildEmptyFindingsWithIncompleteCoverage(t *testing.T) {

@@ -139,8 +139,12 @@ func Build(snap intake.Snapshot, meta *assessment.PackageMeta, analysisRes analy
 		if f.Classification == string(ClassificationInformational) {
 			classification = ClassificationInformational
 		}
+		detector := f.Detector
+		if detector == "" {
+			detector = analysis.DetectorAuthorization
+		}
 		findings[i] = Finding{
-			Detector:       "analysis/authorization",
+			Detector:       detector,
 			Classification: classification,
 			Severity:       SeverityUnspecified,
 			Reason:         f.Reason,

@@ -23,9 +23,13 @@ type Evidence struct {
 	Start, End                  token.Position // End is exclusive.
 }
 
+// DetectorAuthorization identifies Edgecase's owner-only configuration policy detector.
+const DetectorAuthorization = "analysis/authorization"
+
 type Finding struct {
 	Evidence
 	Classification string
+	Detector       string
 }
 
 type Result struct {
@@ -232,7 +236,11 @@ func checkFiles(files []sourceFile, p Policy) (Result, error) {
 			}
 			if s.Tok == token.ASSIGN && lhs == p.Protected && (ident(rhs) == value || stringLiteral(rhs)) {
 				if !authorized {
-					result.Findings = append(result.Findings, Finding{evidence(s, "direct write without a preceding terminating immediate-caller versus owner check"), "Potential"})
+					result.Findings = append(result.Findings, Finding{
+						Evidence:       evidence(s, "direct write without a preceding terminating immediate-caller versus owner check"),
+						Classification: "Potential",
+						Detector:       DetectorAuthorization,
+					})
 				}
 				continue
 			}
