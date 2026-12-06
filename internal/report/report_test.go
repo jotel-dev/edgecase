@@ -206,6 +206,31 @@ func TestBuildPreservesDetectorIdentifier(t *testing.T) {
 	}
 }
 
+func TestBuildPreservesOriginCallerDetectorIdentifier(t *testing.T) {
+	f, err := intake.NewFile("admin.gno", []byte("package admin\nimport \"chain/runtime/unsafe\"\nvar owner address\nfunc SetPaused(cur realm) {\n\tif unsafe.OriginCaller() != owner {\n\t\tpanic(\"owner only\")\n\t}\n}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := buildTestDeployedSnapshot(t, "gno.land/r/demo/admin", []intake.File{f}, nil)
+	res, err := analysis.CheckUnsafeOriginCallerSnapshot(snap)
+	if err != nil {
+		t.Fatalf("CheckUnsafeOriginCallerSnapshot: %v", err)
+	}
+	rep, err := Build(snap, nil, res)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if len(rep.Findings) != 1 {
+		t.Fatalf("expected 1 finding, got %d", len(rep.Findings))
+	}
+	if rep.Findings[0].Detector != analysis.DetectorUnsafeOriginCaller {
+		t.Fatalf("expected detector %q, got %q", analysis.DetectorUnsafeOriginCaller, rep.Findings[0].Detector)
+	}
+	if rep.Findings[0].Classification != ClassificationPotential {
+		t.Fatalf("expected ClassificationPotential, got %q", rep.Findings[0].Classification)
+	}
+}
+
 func TestBuildEmptyFindingsWithIncompleteCoverage(t *testing.T) {
 	f, _ := intake.NewFile("a.gno", []byte("package demo\n"))
 
