@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/gnolang/gno/gnovm/pkg/parser"
+	"github.com/jotel-dev/edgecase/internal/intake"
 )
 
 // Policy names an exported crossing setter, its protected string, and its owner address.
@@ -32,37 +33,100 @@ type Result struct {
 	Incomplete []Evidence
 }
 
-// Check analyzes production files in one realm directory. Errors mean intake
-// failed; an empty Findings slice alone says nothing about coverage.
-func Check(dir string, p Policy) (Result, error) {
-	var result Result
+type sourceFile struct {
+	name     string
+	src      []byte
+	fromDisk bool
+}
+
+func validatePolicy(p Policy) error {
 	if !token.IsIdentifier(p.Function) || !ast.IsExported(p.Function) ||
 		!token.IsIdentifier(p.Owner) || !token.IsIdentifier(p.Protected) ||
 		p.Owner == p.Protected || p.Owner == "_" || p.Protected == "_" {
-		return result, fmt.Errorf("expected an exported function and distinct owner and state identifiers")
+		return fmt.Errorf("expected an exported function and distinct owner and state identifiers")
 	}
-	set := token.NewFileSet()
+	return nil
+}
+
+// Check analyzes production files in one realm directory. Errors mean intake
+// failed; an empty Findings slice alone says nothing about coverage.
+func Check(dir string, p Policy) (Result, error) {
+	if err := validatePolicy(p); err != nil {
+		return Result{}, err
+	}
 	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return Result{}, err
+	}
+	var files []sourceFile
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".gno") || strings.HasSuffix(name, "_test.gno") || strings.HasSuffix(name, "_filetest.gno") {
+			continue
+		}
+		files = append(files, sourceFile{name: filepath.Join(dir, name), fromDisk: true})
+	}
+	return checkFiles(files, p)
+}
+
+// CheckSnapshot verifies snap and analyzes its production .gno files in memory.
+// Any snapshot coverage gaps are propagated into Result.Incomplete.
+func CheckSnapshot(snap intake.Snapshot, p Policy) (Result, error) {
+	if err := snap.Verify(); err != nil {
+		return Result{}, err
+	}
+	var files []sourceFile
+	for _, f := range snap.Files {
+		if !strings.HasSuffix(f.Name, ".gno") || strings.HasSuffix(f.Name, "_test.gno") || strings.HasSuffix(f.Name, "_filetest.gno") {
+			continue
+		}
+		data := f.Data
+		if data == nil {
+			data = []byte{}
+		}
+		files = append(files, sourceFile{name: f.Name, src: data})
+	}
+	result, err := checkFiles(files, p)
 	if err != nil {
 		return result, err
 	}
+	for _, gap := range snap.CoverageGaps {
+		result.Incomplete = append(result.Incomplete, Evidence{
+			Function:  p.Function,
+			Protected: p.Protected,
+			Reason:    "snapshot coverage gap: " + gap,
+		})
+	}
+	return result, nil
+}
+
+func checkFiles(files []sourceFile, p Policy) (Result, error) {
+	var result Result
+	if err := validatePolicy(p); err != nil {
+		return result, err
+	}
+	set := token.NewFileSet()
 	var target *ast.FuncDecl
 	var targetFile *ast.File
 	var pkg string
 	vars := map[string]string{}
 	firstDeclaration := map[string]token.Position{}
 	shadowed := false
-	for _, entry := range entries {
-		name := entry.Name()
-		if entry.IsDir() || !strings.HasSuffix(name, ".gno") || strings.HasSuffix(name, "_test.gno") || strings.HasSuffix(name, "_filetest.gno") {
-			continue
+	for _, sf := range files {
+		var src any
+		if !sf.fromDisk {
+			if sf.src == nil {
+				src = []byte{}
+			} else {
+				src = sf.src
+			}
 		}
-		file, err := parser.ParseFile(set, filepath.Join(dir, name), nil, 0)
+		file, err := parser.ParseFile(set, sf.name, src, 0)
 		if err != nil {
 			return result, err
 		}
 		if pkg != "" && pkg != file.Name.Name {
-			return result, fmt.Errorf("mixed production packages in %s", dir)
+			return result, fmt.Errorf("mixed production packages")
 		}
 		pkg = file.Name.Name
 		for _, binding := range []string{p.Protected, p.Owner} {
