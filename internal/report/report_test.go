@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"go/token"
+	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -278,6 +279,214 @@ func TestBuildPreservesMutablePointerLeakDetectorIdentifier(t *testing.T) {
 	}
 	if rep.Findings[0].Classification != ClassificationPotential {
 		t.Fatalf("expected ClassificationPotential, got %q", rep.Findings[0].Classification)
+	}
+}
+
+func TestBuildWithAnalyzeSnapshotEndToEnd(t *testing.T) {
+	src := `package vault
+
+import (
+	"chain/banker"
+	"chain/runtime/unsafe"
+	"gno.land/p/nt/avl/v0"
+)
+
+var (
+	owner    address
+	balances = avl.NewTree()
+)
+
+func Deposit(cur realm) {
+	_ = unsafe.OriginSend()
+}
+
+func SetPaused(cur realm) {
+	if unsafe.OriginCaller() != owner {
+		panic("unauthorized")
+	}
+}
+
+func GetBanker(cur realm) banker.Banker {
+	return banker.NewBanker(banker.BankerTypeRealmSend, cur)
+}
+
+func GetBalances() *avl.Tree {
+	return balances
+}
+`
+	configSrc := `package vault
+
+var configValue string
+
+func UpdateConfig(cur realm, next string) {
+	if !cur.IsCurrent() {
+		panic("invalid realm context")
+	}
+	configValue = next
+}
+`
+	f1, err := intake.NewFile("vault.gno", []byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f2, err := intake.NewFile("config.gno", []byte(configSrc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gap := "unresolved external import: gno.land/p/nt/avl/v0"
+	snap := buildTestDeployedSnapshot(t, "gno.land/r/demo/vault", []intake.File{f1, f2}, []string{gap})
+	meta := &assessment.PackageMeta{
+		Path:   "gno.land/r/demo/vault",
+		Status: assessment.StatusLive,
+		Height: 42,
+	}
+	pol := analysis.Policy{Function: "UpdateConfig", Protected: "configValue", Owner: "owner"}
+
+	res, err := analysis.AnalyzeSnapshot(snap, analysis.Options{AuthorizationPolicy: &pol})
+	if err != nil {
+		t.Fatalf("AnalyzeSnapshot: %v", err)
+	}
+	rep, err := Build(snap, meta, res)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	if rep.Target.Origin != intake.OriginDeployed || rep.PackageMeta == nil || rep.PackageMeta.Path != snap.PackagePath {
+		t.Fatalf("unexpected target/meta provenance: target=%+v meta=%+v", rep.Target, rep.PackageMeta)
+	}
+	if rep.CoverageStatus != CoverageIncomplete {
+		t.Fatalf("expected CoverageIncomplete, got %q", rep.CoverageStatus)
+	}
+	if len(rep.CoverageGaps) != 1 || rep.CoverageGaps[0] != gap {
+		t.Fatalf("expected 1 coverage gap %q, got %+v", gap, rep.CoverageGaps)
+	}
+	if len(rep.Incomplete) != 1 || rep.Incomplete[0].Reason != "snapshot coverage gap: "+gap {
+		t.Fatalf("expected 1 deduplicated incomplete gap entry, got %+v", rep.Incomplete)
+	}
+
+	wantDetectors := []string{
+		analysis.DetectorUnsafeOriginSend,
+		analysis.DetectorUnsafeOriginCaller,
+		analysis.DetectorBankerCapabilityLeak,
+		analysis.DetectorMutablePointerLeak,
+		analysis.DetectorAuthorization,
+	}
+	if len(rep.Findings) != len(wantDetectors) {
+		t.Fatalf("expected %d findings, got %d: %+v", len(wantDetectors), len(rep.Findings), rep.Findings)
+	}
+	for i, wantDet := range wantDetectors {
+		if rep.Findings[i].Detector != wantDet {
+			t.Fatalf("finding[%d]: expected detector %q, got %q", i, wantDet, rep.Findings[i].Detector)
+		}
+		if rep.Findings[i].Classification != ClassificationPotential {
+			t.Fatalf("finding[%d]: expected Potential, got %q", i, rep.Findings[i].Classification)
+		}
+	}
+}
+
+func TestBuildLocalAnalyzeSnapshotEndToEnd(t *testing.T) {
+	dir := t.TempDir()
+	vaultSrc := `package vault
+
+import (
+	"chain/banker"
+	"chain/runtime/unsafe"
+	"gno.land/p/nt/avl/v0"
+)
+
+var (
+	owner    address
+	balances = avl.NewTree()
+)
+
+func Deposit(cur realm) {
+	_ = unsafe.OriginSend()
+}
+
+func SetPaused(cur realm) {
+	if unsafe.OriginCaller() != owner {
+		panic("unauthorized")
+	}
+}
+
+func GetBanker(cur realm) banker.Banker {
+	return banker.NewBanker(banker.BankerTypeRealmSend, cur)
+}
+
+func GetBalances() *avl.Tree {
+	return balances
+}
+`
+	configSrc := `package vault
+
+var configValue string
+
+func UpdateConfig(cur realm, next string) {
+	if !cur.IsCurrent() {
+		panic("invalid realm context")
+	}
+	configValue = next
+}
+`
+	gnomod := "module = \"gno.land/r/local/vault\"\ngno = \"0.9\"\n"
+	for name, content := range map[string]string{
+		"vault.gno":   vaultSrc,
+		"config.gno":  configSrc,
+		"gnomod.toml": gnomod,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	snap, err := intake.LoadLocal(dir)
+	if err != nil {
+		t.Fatalf("LoadLocal: %v", err)
+	}
+	pol := analysis.Policy{Function: "UpdateConfig", Protected: "configValue", Owner: "owner"}
+	res, err := analysis.AnalyzeSnapshot(snap, analysis.Options{AuthorizationPolicy: &pol})
+	if err != nil {
+		t.Fatalf("AnalyzeSnapshot: %v", err)
+	}
+	rep, err := Build(snap, nil, res)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	if rep.Target.Origin != intake.OriginLocal || rep.PackageMeta != nil || rep.Target.PackagePath != "gno.land/r/local/vault" {
+		t.Fatalf("unexpected local target/meta provenance: target=%+v meta=%+v", rep.Target, rep.PackageMeta)
+	}
+	if rep.Target.SnapshotDigest == "" || len(rep.Target.Files) != 3 {
+		t.Fatalf("expected valid local digest and 3 files, got digest=%q files=%d", rep.Target.SnapshotDigest, len(rep.Target.Files))
+	}
+	wantGap := "unresolved external import: gno.land/p/nt/avl/v0"
+	if rep.CoverageStatus != CoverageIncomplete {
+		t.Fatalf("expected CoverageIncomplete, got %q", rep.CoverageStatus)
+	}
+	if len(rep.CoverageGaps) != 1 || rep.CoverageGaps[0] != wantGap {
+		t.Fatalf("expected 1 coverage gap %q, got %+v", wantGap, rep.CoverageGaps)
+	}
+	if len(rep.Incomplete) != 1 || rep.Incomplete[0].Reason != "snapshot coverage gap: "+wantGap {
+		t.Fatalf("expected 1 deduplicated incomplete gap entry, got %+v", rep.Incomplete)
+	}
+
+	wantDetectors := []string{
+		analysis.DetectorUnsafeOriginSend,
+		analysis.DetectorUnsafeOriginCaller,
+		analysis.DetectorBankerCapabilityLeak,
+		analysis.DetectorMutablePointerLeak,
+		analysis.DetectorAuthorization,
+	}
+	if len(rep.Findings) != len(wantDetectors) {
+		t.Fatalf("expected %d findings, got %d: %+v", len(wantDetectors), len(rep.Findings), rep.Findings)
+	}
+	for i, wantDet := range wantDetectors {
+		if rep.Findings[i].Detector != wantDet {
+			t.Fatalf("finding[%d]: expected detector %q, got %q", i, wantDet, rep.Findings[i].Detector)
+		}
+		if rep.Findings[i].Classification != ClassificationPotential {
+			t.Fatalf("finding[%d]: expected Potential, got %q", i, rep.Findings[i].Classification)
+		}
 	}
 }
 
