@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -46,7 +47,9 @@ type Config struct {
 	GnoRootDir              string
 	Timeout                 time.Duration
 	DisableNetworkIsolation bool
-	beforeCopyHook          func() // test-only hook to simulate TOCTOU source mutation
+	beforeCopyHook          func()   // test-only hook to simulate TOCTOU source mutation
+	unsharePaths            []string // test-only override for trusted unshare binary locations
+	allowNonRootUnshare     bool     // test-only override to exercise failing fake unshare scripts as non-root
 }
 
 // IsolationInfo records what execution isolation was actually applied.
@@ -385,23 +388,19 @@ func executeProbe(ctx context.Context, cfg Config, srcDir, pkgName, wantManifest
 		ScrubbedEnvironment: true,
 		FilesystemIsolated:  false,
 	}
-	useUnshare := false
+	unshareBin := ""
 	if !cfg.DisableNetworkIsolation {
-		if unshareBin, err := exec.LookPath("unshare"); err == nil {
-			probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			probeCmd := exec.CommandContext(probeCtx, unshareBin, "--kill-child", "-Urn", "true")
-			probeCmd.Env = env
-			if err := probeCmd.Run(); err == nil {
-				useUnshare = true
-				isolation.NetworkNamespaceIsolated = true
-				isolation.Details = "Linux user+network namespace via unshare --kill-child -Urn with process-group kill; filesystem is not jailed (read access to gno-src and disposable workspace)."
-			} else {
-				isolation.Details = fmt.Sprintf("unshare --kill-child -Urn unavailable (%v); running without network namespace isolation.", err)
-			}
-			cancel()
-		} else {
-			isolation.Details = "unshare binary not found; running without network namespace isolation."
+		var isoErr error
+		unshareBin, isoErr = probeNetworkIsolation(ctx, env, cfg.unsharePaths, cfg.allowNonRootUnshare)
+		if isoErr != nil {
+			isolation.Details = isoErr.Error()
+			report.Isolation = isolation
+			report.Outcome = OutcomeIncomplete
+			report.IncompleteReason = isoErr.Error()
+			return report, isoErr
 		}
+		isolation.NetworkNamespaceIsolated = true
+		isolation.Details = "Linux user+network namespace via unshare --kill-child -Urn with process-group kill; filesystem is not jailed (read access to gno-src and disposable workspace)."
 	} else {
 		isolation.Details = "network namespace isolation disabled by configuration; running without network namespace isolation."
 	}
@@ -410,7 +409,7 @@ func executeProbe(ctx context.Context, cfg Config, srcDir, pkgName, wantManifest
 	// Verify pinned Gno v1.8.1 toolchain before executing tests.
 	verCtx, verCancel := context.WithTimeout(ctx, timeout)
 	defer verCancel()
-	verOut, verExit, verTimedOut, verErr := runCommand(verCtx, useUnshare, gnoBin, []string{"version"}, env)
+	verOut, verExit, verTimedOut, verErr := runCommand(verCtx, unshareBin, gnoBin, []string{"version"}, env)
 	report.ToolVersion = strings.TrimSpace(verOut)
 	if verTimedOut {
 		report.TimedOut = true
@@ -436,8 +435,8 @@ func executeProbe(ctx context.Context, cfg Config, srcDir, pkgName, wantManifest
 		"-timeout", timeout.String(),
 		".",
 	}
-	if useUnshare {
-		report.Command = append([]string{"unshare", "--kill-child", "-Urn", "--", gnoBin}, testArgs...)
+	if unshareBin != "" {
+		report.Command = append([]string{unshareBin, "--kill-child", "-Urn", "--", gnoBin}, testArgs...)
 	} else {
 		report.Command = append([]string{gnoBin}, testArgs...)
 	}
@@ -445,7 +444,7 @@ func executeProbe(ctx context.Context, cfg Config, srcDir, pkgName, wantManifest
 	runCtx, runCancel := context.WithTimeout(ctx, timeout)
 	defer runCancel()
 	start := time.Now()
-	rawOut, exitCode, timedOut, runErr := runCommand(runCtx, useUnshare, gnoBin, testArgs, env)
+	rawOut, exitCode, timedOut, runErr := runCommand(runCtx, unshareBin, gnoBin, testArgs, env)
 	report.Duration = time.Since(start)
 	report.ExitCode = exitCode
 	report.TimedOut = timedOut
@@ -499,11 +498,68 @@ func resolveConfig(cfg Config) (gnoBin, gnoRootDir string, timeout time.Duration
 	return gnoBin, gnoRootDir, timeout, nil
 }
 
-func runCommand(ctx context.Context, useUnshare bool, bin string, args []string, env []string) (string, int, bool, error) {
+var defaultTrustedUnsharePaths = []string{"/usr/bin/unshare", "/bin/unshare"}
+
+func resolveTrustedUnshare(candidates []string, allowNonRoot bool) (string, error) {
+	if len(candidates) == 0 {
+		candidates = defaultTrustedUnsharePaths
+	}
+	reasons := make([]string, 0, len(candidates))
+	for _, candidate := range candidates {
+		info, err := os.Stat(candidate)
+		if err != nil {
+			reasons = append(reasons, fmt.Sprintf("%s: %v", candidate, err))
+			continue
+		}
+		if !info.Mode().IsRegular() {
+			reasons = append(reasons, fmt.Sprintf("%s: not a regular file", candidate))
+			continue
+		}
+		perm := info.Mode().Perm()
+		if perm&0111 == 0 {
+			reasons = append(reasons, fmt.Sprintf("%s: not executable (mode %04o)", candidate, perm))
+			continue
+		}
+		if perm&0022 != 0 {
+			reasons = append(reasons, fmt.Sprintf("%s: writable by group or others (mode %04o)", candidate, perm))
+			continue
+		}
+		if runtime.GOOS == "linux" && !allowNonRoot {
+			stat, ok := info.Sys().(*syscall.Stat_t)
+			if !ok {
+				reasons = append(reasons, fmt.Sprintf("%s: cannot verify ownership", candidate))
+				continue
+			}
+			if stat.Uid != 0 {
+				reasons = append(reasons, fmt.Sprintf("%s: not owned by root (uid=%d)", candidate, stat.Uid))
+				continue
+			}
+		}
+		return candidate, nil
+	}
+	return "", fmt.Errorf("no valid trusted unshare binary in %v (%s)", candidates, strings.Join(reasons, "; "))
+}
+
+func probeNetworkIsolation(ctx context.Context, env []string, candidates []string, allowNonRoot bool) (string, error) {
+	unshareBin, err := resolveTrustedUnshare(candidates, allowNonRoot)
+	if err != nil {
+		return "", fmt.Errorf("network namespace isolation required: %w", err)
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	probeCmd := exec.CommandContext(probeCtx, unshareBin, "--kill-child", "-Urn", "true")
+	probeCmd.Env = env
+	if err := probeCmd.Run(); err != nil {
+		return "", fmt.Errorf("network namespace isolation required but %s --kill-child -Urn failed: %w", unshareBin, err)
+	}
+	return unshareBin, nil
+}
+
+func runCommand(ctx context.Context, unshareBin, bin string, args []string, env []string) (string, int, bool, error) {
 	var cmd *exec.Cmd
-	if useUnshare {
+	if unshareBin != "" {
 		full := append([]string{"--kill-child", "-Urn", "--", bin}, args...)
-		cmd = exec.CommandContext(ctx, "unshare", full...)
+		cmd = exec.CommandContext(ctx, unshareBin, full...)
 	} else {
 		cmd = exec.CommandContext(ctx, bin, args...)
 	}

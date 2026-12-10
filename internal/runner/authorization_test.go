@@ -81,8 +81,8 @@ func TestRunAuthorizationAndControl(t *testing.T) {
 	if vulnReport.ToolVersion != "gno version: v1.8.1" || vulnReport.ExitCode != 0 || vulnReport.TimedOut {
 		t.Fatalf("unexpected tool metadata: version=%q exit=%d timedOut=%t", vulnReport.ToolVersion, vulnReport.ExitCode, vulnReport.TimedOut)
 	}
-	if !vulnReport.Isolation.DisposableWorkspace || !vulnReport.Isolation.ScrubbedEnvironment || !vulnReport.Isolation.NetworkNamespaceIsolated {
-		t.Fatalf("expected disposable workspace, scrubbed env, and network namespace isolation: %+v", vulnReport.Isolation)
+	if !vulnReport.Isolation.DisposableWorkspace || !vulnReport.Isolation.ScrubbedEnvironment || !vulnReport.Isolation.NetworkNamespaceIsolated || vulnReport.Isolation.FilesystemIsolated {
+		t.Fatalf("expected disposable workspace, scrubbed env, network namespace isolation, and no filesystem isolation: %+v", vulnReport.Isolation)
 	}
 	if vulnReport.ExpectedState != "owner-value" {
 		t.Fatalf("expected state mutated: %q", vulnReport.ExpectedState)
@@ -106,6 +106,9 @@ func TestRunAuthorizationAndControl(t *testing.T) {
 	}
 	if ctrlReport.Outcome != OutcomeRejectedByControl {
 		t.Fatalf("unexpected control outcome: %+v", ctrlReport)
+	}
+	if !ctrlReport.Isolation.DisposableWorkspace || !ctrlReport.Isolation.ScrubbedEnvironment || !ctrlReport.Isolation.NetworkNamespaceIsolated || ctrlReport.Isolation.FilesystemIsolated {
+		t.Fatalf("expected disposable workspace, scrubbed env, network namespace isolation, and no filesystem isolation in control: %+v", ctrlReport.Isolation)
 	}
 	cObs := ctrlReport.Observed
 	if !cObs.Complete || cObs.InitialBaseline != "" || cObs.OwnerRejected || cObs.AfterOwnerUpdate != "owner-value" ||
@@ -405,4 +408,238 @@ func TestSecureControlRejectsUnexpectedResult(t *testing.T) {
 			}
 		})
 	}
+}
+
+func writeRecordingFakeGno(t *testing.T) (gnoBin string, logFile string) {
+	t.Helper()
+	logFile = filepath.Join(t.TempDir(), "invocations.log")
+	script := fmt.Sprintf(`
+echo "$*" >> %q
+if [ "$1" = "version" ]; then
+  echo "gno version: v1.8.1"
+  exit 0
+fi
+exit 0
+`, logFile)
+	return writeFakeGno(t, script), logFile
+}
+
+func TestFailClosedWhenUnshareMissing(t *testing.T) {
+	scenario := buildVulnScenario(t, vulnFixtureDir)
+	fakeGno, logFile := writeRecordingFakeGno(t)
+
+	missingUnshare := filepath.Join(t.TempDir(), "missing-unshare")
+	r, err := RunAuthorization(context.Background(), Config{
+		GnoBin:       fakeGno,
+		unsharePaths: []string{missingUnshare},
+	}, vulnFixtureDir, scenario)
+	if err == nil {
+		t.Fatalf("expected error when unshare is missing, got nil (report=%+v)", r)
+	}
+	if r.Outcome != OutcomeIncomplete || r.Classification != "Potential" {
+		t.Fatalf("expected Incomplete/Potential, got outcome=%q classification=%q", r.Outcome, r.Classification)
+	}
+	if !strings.Contains(r.IncompleteReason, "unshare") {
+		t.Fatalf("expected IncompleteReason to mention unshare, got %q", r.IncompleteReason)
+	}
+	if r.Isolation.NetworkNamespaceIsolated || r.Isolation.FilesystemIsolated {
+		t.Fatalf("expected NetworkNamespaceIsolated=false and FilesystemIsolated=false, got %+v", r.Isolation)
+	}
+	if r.ToolVersion != "" || len(r.Command) != 0 || r.RawOutput != "" {
+		t.Fatalf("expected no gno execution after isolation failure, got version=%q cmd=%v output=%q", r.ToolVersion, r.Command, r.RawOutput)
+	}
+	if invocations, readErr := os.ReadFile(logFile); !errors.Is(readErr, os.ErrNotExist) {
+		t.Fatalf("expected zero gno invocations (neither version nor test), got err=%v log=%q", readErr, string(invocations))
+	}
+}
+
+func TestFailClosedWhenUnshareNamespaceFails(t *testing.T) {
+	scenario := buildVulnScenario(t, vulnFixtureDir)
+	fakeGno, logFile := writeRecordingFakeGno(t)
+
+	fakeUnshareDir := t.TempDir()
+	fakeUnshare := filepath.Join(fakeUnshareDir, "unshare")
+	if err := os.WriteFile(fakeUnshare, []byte("#!/bin/sh\necho 'unshare: operation not permitted' >&2\nexit 1\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	r, err := RunAuthorization(context.Background(), Config{
+		GnoBin:              fakeGno,
+		unsharePaths:        []string{fakeUnshare},
+		allowNonRootUnshare: true,
+	}, vulnFixtureDir, scenario)
+	if err == nil {
+		t.Fatalf("expected error when unshare namespace creation fails, got nil (report=%+v)", r)
+	}
+	if r.Outcome != OutcomeIncomplete || r.Classification != "Potential" {
+		t.Fatalf("expected Incomplete/Potential, got outcome=%q classification=%q", r.Outcome, r.Classification)
+	}
+	if !strings.Contains(r.IncompleteReason, "unshare") {
+		t.Fatalf("expected IncompleteReason to mention unshare, got %q", r.IncompleteReason)
+	}
+	if r.Isolation.NetworkNamespaceIsolated || r.Isolation.FilesystemIsolated {
+		t.Fatalf("expected NetworkNamespaceIsolated=false and FilesystemIsolated=false, got %+v", r.Isolation)
+	}
+	if r.ToolVersion != "" || len(r.Command) != 0 || r.RawOutput != "" {
+		t.Fatalf("expected no gno execution after isolation failure, got version=%q cmd=%v output=%q", r.ToolVersion, r.Command, r.RawOutput)
+	}
+	if invocations, readErr := os.ReadFile(logFile); !errors.Is(readErr, os.ErrNotExist) {
+		t.Fatalf("expected zero gno invocations (neither version nor test), got err=%v log=%q", readErr, string(invocations))
+	}
+}
+
+func TestDisableNetworkIsolationOverrideReported(t *testing.T) {
+	scenario := buildVulnScenario(t, vulnFixtureDir)
+	validOut := `=== RUN   TestEdgecaseAuthorizationProbe
+    EDGECASE_OBS_INIT initial_baseline=""
+    EDGECASE_OBS_OWNER owner_rejected=false owner_panic="" after_owner_update="owner-value"
+    EDGECASE_OBS_UNAUTH unauthorized_rejected=false unauthorized_panic="" final_state="attacker-value"
+--- PASS: TestEdgecaseAuthorizationProbe (0.01s)
+`
+	fakeGno := writeFakeGnoWithTestOutput(t, validOut, 0)
+
+	// Clear PATH to confirm override does not depend on unshare being present.
+	t.Setenv("PATH", t.TempDir())
+
+	r, err := RunAuthorization(context.Background(), Config{
+		GnoBin:                  fakeGno,
+		DisableNetworkIsolation: true,
+	}, vulnFixtureDir, scenario)
+	if err != nil {
+		t.Fatalf("expected DisableNetworkIsolation override to succeed, got err=%v (reason=%s)", err, r.IncompleteReason)
+	}
+	if r.Outcome != OutcomeConfirmedVulnerability || r.Classification != "Confirmed" {
+		t.Fatalf("expected ConfirmedVulnerability/Confirmed, got outcome=%q classification=%q", r.Outcome, r.Classification)
+	}
+	if !r.Isolation.DisposableWorkspace || !r.Isolation.ScrubbedEnvironment {
+		t.Fatalf("expected DisposableWorkspace=true and ScrubbedEnvironment=true, got %+v", r.Isolation)
+	}
+	if r.Isolation.NetworkNamespaceIsolated || r.Isolation.FilesystemIsolated {
+		t.Fatalf("expected NetworkNamespaceIsolated=false and FilesystemIsolated=false, got %+v", r.Isolation)
+	}
+	if !strings.Contains(r.Isolation.Details, "disabled by configuration") {
+		t.Fatalf("expected Isolation.Details to report disabled configuration, got %q", r.Isolation.Details)
+	}
+	if len(r.Command) == 0 || r.Command[0] != fakeGno {
+		t.Fatalf("expected direct gno command %q without unshare, got %v", fakeGno, r.Command)
+	}
+}
+
+func TestIgnoresFakeUnshareInInheritedPATH(t *testing.T) {
+	scenario := buildVulnScenario(t, vulnFixtureDir)
+	validOut := `=== RUN   TestEdgecaseAuthorizationProbe
+    EDGECASE_OBS_INIT initial_baseline=""
+    EDGECASE_OBS_OWNER owner_rejected=false owner_panic="" after_owner_update="owner-value"
+    EDGECASE_OBS_UNAUTH unauthorized_rejected=false unauthorized_panic="" final_state="attacker-value"
+--- PASS: TestEdgecaseAuthorizationProbe (0.01s)
+`
+	fakeGno := writeFakeGnoWithTestOutput(t, validOut, 0)
+
+	fakeUnshareDir := t.TempDir()
+	sentinel := filepath.Join(t.TempDir(), "fake-unshare-invoked")
+	fakeUnshare := filepath.Join(fakeUnshareDir, "unshare")
+	script := fmt.Sprintf("#!/bin/sh\necho invoked > %q\nexit 1\n", sentinel)
+	if err := os.WriteFile(fakeUnshare, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeUnshareDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	r, err := RunAuthorization(context.Background(), Config{GnoBin: fakeGno}, vulnFixtureDir, scenario)
+	if err != nil {
+		t.Fatalf("expected trusted system unshare to be used despite fake unshare in PATH, got err=%v (reason=%s)", err, r.IncompleteReason)
+	}
+	if _, statErr := os.Stat(sentinel); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("fake unshare in inherited PATH was executed (stat err=%v)", statErr)
+	}
+	if !r.Isolation.NetworkNamespaceIsolated || r.Isolation.FilesystemIsolated {
+		t.Fatalf("expected NetworkNamespaceIsolated=true and FilesystemIsolated=false, got %+v", r.Isolation)
+	}
+	if len(r.Command) == 0 || (r.Command[0] != "/usr/bin/unshare" && r.Command[0] != "/bin/unshare") {
+		t.Fatalf("expected trusted system unshare path in Command[0], got %v", r.Command)
+	}
+}
+
+func TestResolveTrustedUnshareSecurityChecks(t *testing.T) {
+	t.Run("rejects_group_and_world_writable_executables", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			mode os.FileMode
+		}{
+			{name: "group_writable", mode: 0720},
+			{name: "world_writable", mode: 0702},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				p := filepath.Join(t.TempDir(), "unshare")
+				if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(p, tc.mode); err != nil {
+					t.Fatal(err)
+				}
+				_, err := resolveTrustedUnshare([]string{p}, false)
+				if err == nil || !strings.Contains(err.Error(), "writable by group or others") {
+					t.Fatalf("expected group/other writable error for mode %04o, got %v", tc.mode, err)
+				}
+			})
+		}
+	})
+
+	t.Run("follows_symlinks_to_inspect_target", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "target-unshare")
+		if err := os.WriteFile(target, []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(target, 0720); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(dir, "unshare-link")
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+		_, err := resolveTrustedUnshare([]string{link}, false)
+		if err == nil || !strings.Contains(err.Error(), "writable by group or others") {
+			t.Fatalf("expected symlink target permission check failure, got %v", err)
+		}
+	})
+
+	t.Run("rejects_non_root_owned_executable_and_fails_closed", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "unshare")
+		if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if os.Geteuid() == 0 {
+			if err := os.Chown(p, 65534, 65534); err != nil {
+				t.Skipf("cannot chown test binary to non-root: %v", err)
+			}
+		}
+
+		_, err := resolveTrustedUnshare([]string{p}, false)
+		if err == nil || !strings.Contains(err.Error(), "not owned by root") {
+			t.Fatalf("expected non-root ownership error, got %v", err)
+		}
+
+		scenario := buildVulnScenario(t, vulnFixtureDir)
+		fakeGno, logFile := writeRecordingFakeGno(t)
+		r, runErr := RunAuthorization(context.Background(), Config{
+			GnoBin:       fakeGno,
+			unsharePaths: []string{p},
+		}, vulnFixtureDir, scenario)
+		if runErr == nil || r.Outcome != OutcomeIncomplete || !strings.Contains(r.IncompleteReason, "not owned by root") {
+			t.Fatalf("expected fail-closed Incomplete for non-root unshare, got err=%v report=%+v", runErr, r)
+		}
+		if invocations, readErr := os.ReadFile(logFile); !errors.Is(readErr, os.ErrNotExist) {
+			t.Fatalf("expected zero gno invocations after non-root unshare rejection, got err=%v log=%q", readErr, string(invocations))
+		}
+	})
+
+	t.Run("accepts_valid_trusted_system_unshare", func(t *testing.T) {
+		resolved, err := resolveTrustedUnshare(nil, false)
+		if err != nil {
+			t.Fatalf("expected valid trusted system unshare, got %v", err)
+		}
+		if resolved != "/usr/bin/unshare" && resolved != "/bin/unshare" {
+			t.Fatalf("unexpected trusted unshare path %q", resolved)
+		}
+	})
 }
