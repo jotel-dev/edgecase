@@ -231,6 +231,31 @@ func TestBuildPreservesOriginCallerDetectorIdentifier(t *testing.T) {
 	}
 }
 
+func TestBuildPreservesBankerCapabilityLeakDetectorIdentifier(t *testing.T) {
+	f, err := intake.NewFile("treasury.gno", []byte("package treasury\nimport \"chain/banker\"\nfunc GetBanker(cur realm) banker.Banker {\n\treturn banker.NewBanker(banker.BankerTypeRealmSend, cur)\n}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := buildTestDeployedSnapshot(t, "gno.land/r/demo/treasury", []intake.File{f}, nil)
+	res, err := analysis.CheckBankerCapabilityLeakSnapshot(snap)
+	if err != nil {
+		t.Fatalf("CheckBankerCapabilityLeakSnapshot: %v", err)
+	}
+	rep, err := Build(snap, nil, res)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if len(rep.Findings) != 1 {
+		t.Fatalf("expected 1 finding, got %d", len(rep.Findings))
+	}
+	if rep.Findings[0].Detector != analysis.DetectorBankerCapabilityLeak {
+		t.Fatalf("expected detector %q, got %q", analysis.DetectorBankerCapabilityLeak, rep.Findings[0].Detector)
+	}
+	if rep.Findings[0].Classification != ClassificationPotential {
+		t.Fatalf("expected ClassificationPotential, got %q", rep.Findings[0].Classification)
+	}
+}
+
 func TestBuildEmptyFindingsWithIncompleteCoverage(t *testing.T) {
 	f, _ := intake.NewFile("a.gno", []byte("package demo\n"))
 
